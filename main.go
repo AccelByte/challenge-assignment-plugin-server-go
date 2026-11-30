@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"challenge-assignment-plugin-server-go/pkg/common"
+	"challenge-assignment-plugin-server-go/pkg/observability"
 	assignmentFunction "challenge-assignment-plugin-server-go/pkg/pb"
 	"challenge-assignment-plugin-server-go/pkg/server"
 
@@ -34,10 +35,6 @@ import (
 
 	"github.com/prometheus/client_golang/prometheus/promhttp"
 	"go.opentelemetry.io/contrib/instrumentation/google.golang.org/grpc/otelgrpc"
-	"go.opentelemetry.io/contrib/propagators/b3"
-	"go.opentelemetry.io/otel"
-	"go.opentelemetry.io/otel/propagation"
-	"go.opentelemetry.io/otel/trace"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/health"
 	"google.golang.org/grpc/health/grpc_health_v1"
@@ -45,8 +42,6 @@ import (
 )
 
 const (
-	environment     = "production"
-	id              = int64(1)
 	metricsEndpoint = "/metrics"
 	metricsPort     = 8080
 	grpcPort        = 6565
@@ -54,23 +49,10 @@ const (
 
 var (
 	serviceName = "extend-app-challenge-assignment"
+	appVersion  = common.GetEnv("APP_VERSION", "dev")
 	logLevelStr = common.GetEnv("LOG_LEVEL", "info")
+	logFormat   = common.GetEnv("LOG_FORMAT", "json")
 )
-
-func parseSlogLevel(levelStr string) slog.Level {
-	switch strings.ToLower(levelStr) {
-	case "debug":
-		return slog.LevelDebug
-	case "info":
-		return slog.LevelInfo
-	case "warn", "warning":
-		return slog.LevelWarn
-	case "error", "fatal", "panic":
-		return slog.LevelError
-	default:
-		return slog.LevelInfo
-	}
-}
 
 func main() {
 	go func() {
@@ -81,28 +63,12 @@ func main() {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
-	// Parse log level from environment variable
-	slogLevel := parseSlogLevel(logLevelStr)
-
-	// Create JSON handler for structured logging
-	opts := &slog.HandlerOptions{
-		Level: slogLevel,
-	}
-	handler := slog.NewJSONHandler(os.Stdout, opts)
-	logger := slog.New(handler)
-	slog.SetDefault(logger) // Set as default logger for the application
+	logger := observability.InitLogging(logFormat, logLevelStr)
 
 	logger.Info("starting app server..")
 
 	loggingOptions := []logging.Option{
 		logging.WithLogOnEvents(logging.StartCall, logging.FinishCall, logging.PayloadReceived, logging.PayloadSent),
-		logging.WithFieldsFromContext(func(ctx context.Context) logging.Fields {
-			if span := trace.SpanContextFromContext(ctx); span.IsSampled() {
-				return logging.Fields{"traceID", span.TraceID().String()}
-			}
-
-			return nil
-		}),
 		logging.WithLevels(logging.DefaultClientCodeToLevel),
 		logging.WithDurationField(logging.DurationToDurationField),
 	}
@@ -117,36 +83,27 @@ func main() {
 		logging.StreamServerInterceptor(common.InterceptorLogger(logger), loggingOptions...),
 	}
 
-	// Set Tracer Provider
+	// Set up tracing. Observability never blocks boot: InitTracing starts the app normally with
+	// tracing disabled when no OTLP endpoint is configured.
+	// service.name is OTEL_SERVICE_NAME verbatim, so every language reports the same name for the
+	// same app. The Extend platform sets it to the app name.
 	if val := common.GetEnv("OTEL_SERVICE_NAME", ""); val != "" {
-		serviceName = "extend-app-ca-" + strings.ToLower(val)
+		serviceName = val
 	}
-	tracerProvider, err := common.NewTracerProvider(serviceName, environment, id)
+	shutdownTracing, err := observability.InitTracing(ctx, serviceName, appVersion, observability.AppTypeFunctionOverride, common.GetEnv("AB_NAMESPACE", "accelbyte"))
 	if err != nil {
-		logger.Error("failed to create tracer provider", "error", err)
-		os.Exit(1)
+		logger.WarnContext(ctx, "tracing disabled", slog.String("error", err.Error()))
 	}
-	otel.SetTracerProvider(tracerProvider)
-	defer func(ctx context.Context) {
-		if err := tracerProvider.Shutdown(ctx); err != nil {
-			logger.Error("failed to shutdown tracer provider", "error", err)
-			os.Exit(1)
+	defer func() {
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if err := shutdownTracing(shutdownCtx); err != nil {
+			logger.WarnContext(shutdownCtx, "tracing shutdown failed", slog.String("error", err.Error()))
 		}
-	}(ctx)
-	logger.Info("set tracer provider", "name", serviceName, "environment", environment, "id", id)
+	}()
 
-	// Set Text Map Propagator
-	b := b3.New(b3.WithInjectEncoding(b3.B3MultipleHeader))
-	otel.SetTextMapPropagator(
-		propagation.NewCompositeTextMapPropagator(
-			b,
-			propagation.TraceContext{},
-			propagation.Baggage{},
-		),
-	)
-
-	// Set tracing HTTP transport globally so all outgoing HTTP calls are traced
-	http.DefaultTransport = common.NewTracingRoundTripper()
+	// Trace every outgoing HTTP call globally, including AGS SDK calls.
+	http.DefaultTransport = observability.NewTracingRoundTripper()
 
 	// Preparing the IAM authorization
 	var tokenRepo repository.TokenRepository = sdkAuth.DefaultTokenRepositoryImpl()
@@ -158,7 +115,6 @@ func main() {
 		TokenRepository:        tokenRepo,
 		RefreshTokenRepository: refreshRepo,
 		ConfigRepository:       configRepo,
-
 	}
 
 	if strings.ToLower(common.GetEnv("PLUGIN_GRPC_SERVER_AUTH_ENABLED", "true")) == "true" {
@@ -206,8 +162,6 @@ func main() {
 		log.Fatal(http.ListenAndServe(fmt.Sprintf(":%d", metricsPort), nil))
 	}()
 	logger.Info("serving prometheus metrics", "port", metricsPort, "endpoint", metricsEndpoint)
-
-	logger.Info("set text map propagator")
 
 	// Start gRPC Server
 	logger.Info("starting gRPC server..")
